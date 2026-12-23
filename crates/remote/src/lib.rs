@@ -191,7 +191,10 @@ impl ServerUrl {
     /// Parse a strict browser `Origin` (`scheme://host[:port]` with no path, query, or fragment).
     pub fn parse_origin(input: &str) -> Result<String, String> {
         let url = Self::parse(input)?;
-        if !url.prefix.is_empty() {
+        // Check the path as written: parsing removes the RPC path and extra slashes, which would let
+        // a value such as `https://a//api/v1/rpc` pass as an origin.
+        let written = Url::parse(input.trim()).map_err(|error| format!("Invalid server URL: {error}"))?;
+        if !url.prefix.is_empty() || !written.path.trim_matches('/').is_empty() {
             return Err("Origin must contain only scheme, host and optional port (no path).".into());
         }
         Ok(url.origin())
@@ -323,6 +326,10 @@ mod tests {
 
         assert_eq!(ServerUrl::parse_origin("https://app.example.com:443/").unwrap(), "https://app.example.com");
         assert!(ServerUrl::parse_origin("https://app.example.com/subpath").is_err());
+        // A path that parsing would remove is still a path.
+        assert!(ServerUrl::parse_origin("https://app.example.com/api/v1/rpc").is_err());
+        assert!(ServerUrl::parse_origin("https://app.example.com//api/v1/rpc").is_err());
+        assert_eq!(ServerUrl::parse_origin("https://app.example.com//").unwrap(), "https://app.example.com");
     }
 
     #[test]
