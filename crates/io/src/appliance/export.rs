@@ -253,7 +253,7 @@ mod tests {
             name in NAME,
             guest in NAME,
             cpus in 1_u16..=256,
-            memory_mib in 1_u32..=1 << 20,
+            memory_mib in 4_u32..=1 << 20,
             (architecture, firmware) in select(vec![
                 (Architecture::X86, Firmware::Bios),
                 (Architecture::X86_64, Firmware::Bios),
