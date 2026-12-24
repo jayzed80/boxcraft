@@ -95,6 +95,8 @@ impl Manager {
                 unverified_media: request.unverified_media,
             };
             let target = self.windows_target(id)?;
+            // Refused before the driver disc, which may be a large download.
+            self.needs_new_disk(id)?;
             let drivers = !request.no_virtio_drivers;
             let bundled = crate::bundled_drivers().is_some();
             report(Report::Notice(&windows::notice(target, drivers.then_some(bundled))));

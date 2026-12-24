@@ -106,16 +106,18 @@ fn add_drivers_command(media: Media, install: bool) -> String {
 /// x64, and runs on Windows on Arm through its x64 emulation.
 pub const GUEST_AGENT: &str = r"guest-agent\qemu-ga-x86_64.msi";
 
+/// What installs the QEMU guest agent on x64, and returns when its installer has ended.
+fn install_agent() -> String {
+    format!(
+        r#"(for %d in ({DISC_LETTERS}) do @if exist %d:\{GUEST_AGENT} start "" /wait msiexec /i %d:\{GUEST_AGENT} /qn /norestart)"#
+    )
+}
+
 /// Commands, each run elevated in the guest, that install the QEMU guest agent from the disc as
-/// a service starting at boot. On x64 its installer does that. On Arm it fails to register its VSS
+/// a service starting at boot, on Arm. The installer, which does that on x64, fails there to register its VSS
 /// provider, so its files are only extracted there and the service is made without the provider.
 /// For an answer file: `&` is written `&amp;`. Without the disc they do nothing.
-fn guest_agent_commands(media: Media) -> Vec<String> {
-    if media == Media::X64 {
-        return vec![format!(
-            r#"cmd /c "for %d in ({DISC_LETTERS}) do @if exist %d:\{GUEST_AGENT} start "" /wait msiexec /i %d:\{GUEST_AGENT} /qn /norestart""#
-        )];
-    }
+fn arm_agent_commands() -> Vec<String> {
     const STAGE: &str = r"C:\Windows\Temp\boxcraft-qga";
     const HOME: &str = r"C:\Program Files\Qemu-ga";
     vec![
@@ -326,15 +328,18 @@ pub fn autounattend(answers: &Answers, target: Target, drivers: bool) -> Result<
     // Windows on Arm has no driver for the board's serial port, so with the disc's VirtIO serial
     // driver the line also goes to the port guided setup adds for it (`boxcraft.install`, named in
     // boxcraft-host). A port that is not there only fails its own write.
-    if !drivers.is_empty() {
-        first_logon.extend(guest_agent_commands(target.media()));
-    }
-    let port = if drivers.is_empty() || target.media() == Media::X64 {
-        String::new()
-    } else {
-        format!(r"(echo {MARKER}&gt;\\.\Global\boxcraft.install) &amp; ")
+    // On x64 the agent is installed by the last command itself, so that nothing powers the guest off
+    // while the installer runs, whether or not Windows waits for one command before the next.
+    // Without the agent Windows is installed all the same, so its installer failing is no failure.
+    let before = match target.media() {
+        _ if drivers.is_empty() => String::new(),
+        Media::X64 => format!("{} &amp; ", install_agent()),
+        Media::Arm64 => {
+            first_logon.extend(arm_agent_commands());
+            format!(r"(echo {MARKER}&gt;\\.\Global\boxcraft.install) &amp; ")
+        }
     };
-    first_logon.push(format!(r#"cmd /c "{port}echo {MARKER}&gt;COM1 &amp; shutdown /s /t 0""#));
+    first_logon.push(format!(r#"cmd /c "{before}echo {MARKER}&gt;COM1 &amp; shutdown /s /t 0""#));
     let first_logon: String = first_logon
         .iter()
         .enumerate()
@@ -603,11 +608,7 @@ mod tests {
         assert!(arm.contains("msiexec /a") && !arm.contains("msiexec /i"), "only extracted, never run");
         // `cmd /c "..."` drops its first and last quote, so a command whose own closing quote is missing
         // loses a path's: a copy to Program Files then fails on the space.
-        for command in guest_agent_commands(Media::Arm64)
-            .iter()
-            .chain(&guest_agent_commands(Media::X64))
-            .chain([&add_drivers(Media::Arm64)])
-        {
+        for command in arm_agent_commands().iter().chain([&add_drivers(Media::Arm64)]) {
             assert!(command.starts_with(r#"cmd /c ""#) && command.ends_with('"'), "{command}");
             assert_eq!(command.matches('"').count() % 2, 0, "{command}");
         }
@@ -634,6 +635,17 @@ mod tests {
             let (agent, last) = (text.find("msiexec /i").unwrap(), text.find("shutdown /s").unwrap());
             assert!(text.find(r#"pass="oobeSystem""#).unwrap() < agent && agent < last, "{target:?}");
             assert!(!text.contains("msiexec /a") && !text.contains("sc create"), "{target:?}: extracted as on Arm");
+            // One command waits for the installer, then reports and powers off: nothing else can power
+            // the machine off under it. Its loop is closed first, or it would do all that per drive.
+            let command = text.split("<CommandLine>").find(|command| command.contains("msiexec")).unwrap();
+            let command = command.split("</CommandLine>").next().unwrap();
+            let (loops, then) = command.split_once(" /norestart) &amp; ").unwrap();
+            assert!(
+                loops.starts_with(r#"cmd /c "(for %d in "#) && loops.contains(r#"start "" /wait msiexec /i"#),
+                "{command}"
+            );
+            assert_eq!(then, format!(r#"echo {MARKER}&gt;COM1 &amp; shutdown /s /t 0""#));
+            assert_eq!(text.matches("shutdown /s").count(), 1, "{target:?}");
             // A PC's Windows has COM1, so nothing waits for a port of the driver disc.
             assert!(text.contains(&format!("{MARKER}&gt;COM1")) && !text.contains("boxcraft.install"), "{target:?}");
             assert!(!autounattend(&answers(), target, false).unwrap().contains("msiexec"), "{target:?}");

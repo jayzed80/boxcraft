@@ -851,10 +851,8 @@ mod qemu {
             if !cfg!(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))) {
                 return Err(LINUX_ONLY.into());
             }
+            self.needs_new_disk(id)?;
             let machine = self.get(id).map_err(|e| e.to_string())?;
-            if machine.disk.is_some() {
-                return Err("Guided installation requires a new disk. Existing disks cannot be selected.".into());
-            }
             let recipe = guided::recipe_for(iso).ok_or_else(guided::media_error)?;
             // An x86-64 image on a Mac, or an Arm64 one on a PC, is refused with the image to use.
             if let Some(refusal) = recipe.host_refusal() {
@@ -929,6 +927,13 @@ mod qemu {
             }
             Ok(if uefi { Target::Uefi } else { Target::Bios })
         }
+        /// Refuses guided setup on a machine that has a disk: it only ever writes to a new one.
+        pub(crate) fn needs_new_disk(&self, id: MachineId) -> Result<(), String> {
+            if self.get(id).map_err(|e| e.to_string())?.disk.is_some() {
+                return Err("Guided installation requires a new disk. Existing disks cannot be selected.".into());
+            }
+            Ok(())
+        }
         /// Whether guided Windows setup on this machine should add the VirtIO drivers and the QEMU guest
         /// agent: on every machine it runs on. An Arm64 machine has no network without them. A PC's
         /// network adapter is one Windows knows, and its memory balloon and guest agent port are not.
@@ -968,10 +973,8 @@ mod qemu {
         ) -> Result<LiveSession, String> {
             use guided::windows::Target;
             let target = self.windows_target(id)?;
+            self.needs_new_disk(id)?;
             let machine = self.get(id).map_err(|e| e.to_string())?;
-            if machine.disk.is_some() {
-                return Err("Guided installation requires a new disk. Existing disks cannot be selected.".into());
-            }
             // Checked before anything is created: only the pinned disc, or a disc of the bundled
             // drivers made from files that match the manifest built into BoxCraft, is ever attached.
             // The disc made from the bundle lives until QEMU has opened it, which keeps it open for
@@ -1296,6 +1299,9 @@ mod unsupported {
             _: &crate::guided::windows::Answers,
             _: Option<&crate::DriverDisc>,
         ) -> Result<LiveSession, String> {
+            unavailable()
+        }
+        pub(crate) fn needs_new_disk(&self, _: MachineId) -> Result<(), String> {
             unavailable()
         }
         pub fn windows_wants_drivers(&self, _: MachineId) -> bool {
