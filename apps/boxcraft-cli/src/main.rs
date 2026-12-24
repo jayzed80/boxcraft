@@ -42,7 +42,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
-#[command(version, about = "Manage BoxCraft definitions and inspect the host")]
+#[command(version = boxcraft_engine::BUILD_VERSION, about = "Manage BoxCraft definitions and inspect the host")]
 struct Cli {
     /// Inventory file. Defaults to the per-user BoxCraft data directory.
     #[arg(long, global = true)]
@@ -1062,31 +1062,6 @@ fn serial_socket_response(id: MachineId, socket: &Path, listening: bool, macos: 
     response
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mac_serial_socket_reports_relative_connection_only_when_absolute_path_is_too_long() {
-        let id = "6ca08a5b-259c-46ff-b9a6-5d1b95406f33".parse().unwrap();
-        let fits_dir = format!("/{}", "a".repeat(95));
-        let long_dir = format!("/{}é", "a".repeat(94));
-        let fits = Path::new(&fits_dir).join("serial");
-        let long = Path::new(&long_dir).join("serial");
-        assert!(serial_socket_response(id, &fits, true, true).get("socket_relative").is_none());
-        assert!(serial_socket_response(id, &long, true, false).get("socket_relative").is_none());
-
-        let answer = serial_socket_response(id, &long, true, true);
-        assert_eq!(answer["socket"], json!(long));
-        assert_eq!(answer["listening"], true);
-        let relative = &answer["socket_relative"];
-        let directory = Path::new(relative["directory"].as_str().unwrap());
-        let name = Path::new(relative["path"].as_str().unwrap());
-        assert!(name.is_relative());
-        assert_eq!(directory.join(name), long);
-    }
-}
-
 fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
     // Read only: nothing is created. What is wrong with the file goes to stderr, as every diagnostic does.
     let (preferred, notes, _) = boxcraft_engine::PreferenceStore::read();
@@ -1141,7 +1116,31 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
             check_vm_creation()?;
             json!({"empty_vm_created_and_released": true})
         }
-        Command::Plan { iso } => json!(plan_install_with(&iso, &preferred.new_machine())?),
+        Command::Plan { iso } => {
+            use boxcraft_engine::{catalog::IMAGES, guided::recipe_for};
+            let plan = plan_install_with(&iso, &preferred.new_machine())?;
+            let recipe = (plan.config.guest != "Windows 11").then(|| recipe_for(&iso)).flatten();
+            let refusal = recipe.and_then(|recipe| recipe.host_refusal());
+            let mut result = json!(plan);
+            result["guided_recipe"] = json!(recipe.is_some());
+            result["guided_here"] = json!(recipe.is_some() && refusal.is_none());
+            if let Some(reason) = refusal {
+                result["guidance"] = json!(format!("{reason} Use manual install for this image on this computer."));
+            } else if recipe.is_some() {
+                result["guidance"] = json!(format!(
+                    "{} Image size matches a guided setup recipe for this computer. Install still checks the full digest before creating a disk.",
+                    plan.guidance
+                ));
+            } else if plan.config.guest != "Windows 11"
+                && iso.metadata().is_ok_and(|info| IMAGES.iter().any(|image| image.iso_size == info.len()))
+            {
+                result["guidance"] = json!(format!(
+                    "{} No guided setup recipe matches this image size. Use manual install.",
+                    plan.guidance
+                ));
+            }
+            result
+        }
         Command::Inspect { path } if boxcraft_engine::ExistingKind::of(&path).is_some() => {
             json!(boxcraft_engine::inspect_existing(&path)?)
         }
@@ -1202,7 +1201,19 @@ fn run(cli: Cli) -> Result<Option<Value>, Box<dyn std::error::Error>> {
         Command::Catalog { osinfo: true, .. } => {
             json!(boxcraft_engine::osinfo::bundled()?)
         }
-        Command::Catalog { osinfo_dir: None, .. } => json!(boxcraft_engine::catalog::IMAGES),
+        Command::Catalog { osinfo_dir: None, .. } => {
+            use boxcraft_engine::{catalog::IMAGES, guided::RECIPES};
+            let entries = IMAGES.iter().map(|image| {
+                let recipe = RECIPES.iter().find(|recipe| {
+                    recipe.media().is_some_and(|media| media.id == image.id) && recipe.arch == image.arch
+                });
+                let mut data = json!(image);
+                data["guided_recipe"] = json!(recipe.is_some());
+                data["guided_here"] = json!(recipe.is_some_and(|recipe| recipe.host_refusal().is_none()));
+                data
+            });
+            json!(entries.collect::<Vec<_>>())
+        }
         Command::Catalog { osinfo_dir: Some(dir), .. } => json!(boxcraft_engine::osinfo::browse(&dir)?),
         Command::MacosImage { ipsw } => {
             let image = boxcraft_engine::macos_image(ipsw.as_deref())?;
@@ -2146,4 +2157,29 @@ fn macos_download(
         Some((manager, id)) => manager.download_macos_install(id, &image, directory, &mut progress)?,
         None => boxcraft_engine::download_macos(&image, directory, &mut progress)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mac_serial_socket_reports_relative_connection_only_when_absolute_path_is_too_long() {
+        let id = "6ca08a5b-259c-46ff-b9a6-5d1b95406f33".parse().unwrap();
+        let fits_dir = format!("/{}", "a".repeat(95));
+        let long_dir = format!("/{}é", "a".repeat(94));
+        let fits = Path::new(&fits_dir).join("serial");
+        let long = Path::new(&long_dir).join("serial");
+        assert!(serial_socket_response(id, &fits, true, true).get("socket_relative").is_none());
+        assert!(serial_socket_response(id, &long, true, false).get("socket_relative").is_none());
+
+        let answer = serial_socket_response(id, &long, true, true);
+        assert_eq!(answer["socket"], json!(long));
+        assert_eq!(answer["listening"], true);
+        let relative = &answer["socket_relative"];
+        let directory = Path::new(relative["directory"].as_str().unwrap());
+        let name = Path::new(relative["path"].as_str().unwrap());
+        assert!(name.is_relative());
+        assert_eq!(directory.join(name), long);
+    }
 }
