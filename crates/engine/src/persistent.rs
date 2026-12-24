@@ -929,11 +929,11 @@ mod qemu {
             }
             Ok(if uefi { Target::Uefi } else { Target::Bios })
         }
-        /// Whether guided Windows setup on this machine should add the VirtIO network driver: its
-        /// adapter is VirtIO, which Windows brings no driver for. That is every Arm64 machine, whatever
-        /// its network setting is today. A PC's adapters are ones Windows knows.
+        /// Whether guided Windows setup on this machine should add the VirtIO drivers and the QEMU guest
+        /// agent: on every machine it runs on. An Arm64 machine has no network without them. A PC's
+        /// network adapter is one Windows knows, and its memory balloon and guest agent port are not.
         pub fn windows_wants_drivers(&self, id: MachineId) -> bool {
-            matches!(self.windows_target(id), Ok(guided::windows::Target::Arm { .. }))
+            self.windows_target(id).is_ok()
         }
         /// Where guided Windows setup takes the VirtIO drivers from: the ones this package carries,
         /// or else the pinned driver disc in the library's Media folder, downloaded there first when
@@ -954,7 +954,7 @@ mod qemu {
         /// Boots the installer disc with an answer disc and lets Setup restart the guest. With
         /// `drivers`, the pinned VirtIO driver disc at that path is attached too and the answer file
         /// adds its drivers; the file is checked against the pin again here. Its graphics driver is
-        /// then in Windows, so an Automatic display becomes VirtIO graphics for every start from disk. On BIOS the
+        /// then in Windows, so on an Arm64 machine an Automatic display becomes VirtIO graphics for every start from disk. On BIOS the
         /// answer file skips Setup's TPM and Secure Boot checks. On x86-64 UEFI the machine must have
         /// Secure Boot firmware and a TPM, both stay attached, and Setup checks them itself. On an Arm64
         /// machine on a Mac, Setup checks Secure Boot when the machine has it on and the TPM when it
@@ -974,9 +974,6 @@ mod qemu {
             }
             // Checked before anything is created: only the pinned disc, or a disc of the bundled
             // drivers made from files that match the manifest built into BoxCraft, is ever attached.
-            if drivers.is_some() && !matches!(target, Target::Arm { .. }) {
-                return Err("The VirtIO driver disc is for an Arm64 machine, whose network adapter is VirtIO. This machine's adapter needs no added driver.".into());
-            }
             // The disc made from the bundle lives until QEMU has opened it, which keeps it open for
             // the whole installation through every restart.
             let mut _bundle_disc = None;
@@ -1016,9 +1013,12 @@ mod qemu {
             let prepared = guided::windows::prepare(iso, answers, target, drivers.is_some())?;
             self.allocate_disk_on(id, crate::EngineChoice::Qemu)?;
             // Setup itself keeps the plain framebuffer, which Windows drives with no added driver.
-            // A display chosen by name is the user's and is kept.
+            // A display chosen by name is the user's and is kept, and so is a PC's automatic one.
             let current = self.get(id).map_err(|e| e.to_string())?.config.clone();
-            if drivers.is_some() && current.display == boxcraft_model::DisplayAdapter::Auto {
+            if drivers.is_some()
+                && matches!(target, Target::Arm { .. })
+                && current.display == boxcraft_model::DisplayAdapter::Auto
+            {
                 let config = crate::Definition { display: boxcraft_model::DisplayAdapter::Virtio, ..current };
                 self.update(id, config).map_err(|e| e.to_string())?;
             }
